@@ -5,6 +5,8 @@ import (
 	tea "charm.land/bubbletea/v2"
 )
 
+// store common commands and run them from one place
+
 type Model struct{}
 
 func NewModel() Model {
