@@ -11,9 +11,9 @@ type Command struct {
 	ID          int
 	Name        string
 	Description string
-	Command     string
-	Timestamp   int64
+	Execute     string
 	CreatedAt   int64
+	LastUsed    sql.NullInt64
 }
 
 func InitDB() (*sql.DB, error) {
@@ -33,10 +33,12 @@ func InitDB() (*sql.DB, error) {
 func CreateCommandTable(db *sql.DB) error {
 	query := `
 		CREATE TABLE IF NOT EXISTS commands (
-			id INTEGER PRIMARY KEY AUTOINCREMENT
+			id INTEGER PRIMARY KEY AUTOINCREMENT,
 			name TEXT NOT NULL UNIQUE,
 			description TEXT,
-			ceated_at INTEGER NOT NULL DEFAULT (unixepoch())
+			execute TEXT NOT NULL,
+			created_at INTEGER NOT NULL DEFAULT (unixepoch()),
+			last_used INTEGER
 		)
 	`
 	if _, err := db.Exec(query); err != nil {
@@ -47,11 +49,11 @@ func CreateCommandTable(db *sql.DB) error {
 }
 
 // SaveCommand writes a new command to the commands table
-func SaveCommand(db *sql.DB, name, description, command string) error {
+func SaveCommand(db *sql.DB, name, description, execute string) error {
 	query := `
-		INSERT INTO commands (name, description, command) VALUES (?, ?, ?)
+		INSERT INTO commands (name, description, execute) VALUES (?, ?, ?)
 	`
-	_, err := db.Exec(query, name, description, command)
+	_, err := db.Exec(query, name, description, execute)
 	if err != nil {
 		return err
 	}
@@ -62,7 +64,7 @@ func SaveCommand(db *sql.DB, name, description, command string) error {
 func ListCommands(db *sql.DB) ([]Command, error) {
 	var cmds []Command
 	query := `
-		SELECT id, name, description, command, ceated_at FROM commands
+		SELECT id, name, description, execute, created_at, last_used FROM commands
 	`
 	rows, err := db.Query(query)
 	if err != nil {
@@ -72,7 +74,7 @@ func ListCommands(db *sql.DB) ([]Command, error) {
 
 	for rows.Next() {
 		var cmd Command
-		if err := rows.Scan(&cmd.ID, &cmd.Name, &cmd.Description, &cmd.Command, &cmd.CreatedAt); err != nil {
+		if err := rows.Scan(&cmd.ID, &cmd.Name, &cmd.Description, &cmd.Execute, &cmd.CreatedAt, &cmd.LastUsed); err != nil {
 			return nil, err
 		}
 		cmds = append(cmds, cmd)
@@ -82,11 +84,11 @@ func ListCommands(db *sql.DB) ([]Command, error) {
 }
 
 // UpdateCommand updates a command in the commands table
-func UpdateCommand(db *sql.DB, id int64, name, description, command string) error {
+func UpdateCommand(db *sql.DB, id int64, name, description, execute string) error {
 	query := `
-		UPDATE commands SET name = ?, description = ?, command = ? WHERE id = ?
+		UPDATE commands SET name = ?, description = ?, execute = ? WHERE id = ?
 	`
-	res, err := db.Exec(query, name, description, command, id)
+	res, err := db.Exec(query, name, description, execute, id)
 	if err != nil {
 		return err
 	}
@@ -96,14 +98,35 @@ func UpdateCommand(db *sql.DB, id int64, name, description, command string) erro
 		return err
 	}
 	if rowsAffected == 0 {
-		return sql.ErrNoRows // Or a custom "command not found" error
+		return sql.ErrNoRows
 	}
 
-	return err
+	return nil
 }
 
-// DelectCommand deletes a command from the commands table
-func DelectCommand(db *sql.DB, id int64) error {
+// UpdateLastUsed sets the last_used timestamp of a command to the current Unix time
+func UpdateLastUsed(db *sql.DB, id int64) error {
+	query := `
+		UPDATE commands SET last_used = unixepoch() WHERE id = ?
+	`
+	res, err := db.Exec(query, id)
+	if err != nil {
+		return err
+	}
+
+	rowsAffected, err := res.RowsAffected()
+	if err != nil {
+		return err
+	}
+	if rowsAffected == 0 {
+		return sql.ErrNoRows
+	}
+
+	return nil
+}
+
+// DeleteCommand deletes a command from the commands table
+func DeleteCommand(db *sql.DB, id int64) error {
 	query := `
 		DELETE FROM commands WHERE id = ?
 	`

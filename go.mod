@@ -1,9 +1,14 @@
-module github.com/peterjohnbishop/turbo-barnacle
+module github.com/peterjohnbishop/cmd-launcher
 
 go 1.27.4
 
 require (
-	charm.land/bubbletea/v2 v2.2.0 // indirect
+	charm.land/bubbletea/v2 v2.2.0
+	modernc.org/sqlite v1.64.0
+)
+
+require (
+	charm.land/lipgloss/v2 v2.1.1 // indirect
 	github.com/charmbracelet/colorprofile v0.4.3 // indirect
 	github.com/charmbracelet/ultraviolet v0.0.0-20261008173134-6b8d4baf91b4 // indirect
 	github.com/charmbracelet/x/ansi v0.12.0 // indirect
@@ -27,5 +32,4 @@ require (
 	modernc.org/libc v1.80.1 // indirect
 	modernc.org/mathutil v1.7.1 // indirect
 	modernc.org/memory v1.12.1 // indirect
-	modernc.org/sqlite v1.64.0 // indirect
 )
