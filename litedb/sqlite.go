@@ -3,6 +3,8 @@ package litedb
 
 import (
 	"database/sql"
+	"os"
+	"path/filepath"
 
 	_ "modernc.org/sqlite"
 )
@@ -17,10 +19,22 @@ type Command struct {
 }
 
 func InitDB() (*sql.DB, error) {
-	db, err := sql.Open("sqlite", "./app.db")
+	configDir, err := os.UserConfigDir()
 	if err != nil {
 		return nil, err
 	}
+
+	appDir := filepath.Join(configDir, "cmd-launcher")
+	if err := os.MkdirAll(appDir, 0o755); err != nil {
+		return nil, err
+	}
+
+	dbPath := filepath.Join(appDir, "app.db")
+	db, err := sql.Open("sqlite", dbPath)
+	if err != nil {
+		return nil, err
+	}
+	db.SetMaxOpenConns(1)
 
 	if err := db.Ping(); err != nil {
 		return nil, err

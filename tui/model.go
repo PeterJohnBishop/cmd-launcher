@@ -5,6 +5,9 @@ import (
 	"cmp"
 	"database/sql"
 	"fmt"
+	"os"
+	"os/exec"
+	"runtime"
 	"slices"
 	"strings"
 	"time"
@@ -36,6 +39,15 @@ type commandSavedMsg struct {
 	err error
 }
 
+type commandDeletedMsg struct {
+	err error
+}
+
+type commandSpawnedMsg struct {
+	name string
+	err  error
+}
+
 // Focus targets
 const (
 	focusList        = 0
@@ -46,14 +58,20 @@ const (
 	focusClearBtn    = 5
 	totalFocusStates = 6
 
-	linesPerCommand = 3 // Name line + description line + blank line
+	linesPerCommand  = 3
+	searchInputWidth = 36
 )
 
 type Model struct {
-	Database    *sql.DB
-	CmdSelected int
-	AllCmds     []TerminalCommand
-	selectedCmd *TerminalCommand
+	Database     *sql.DB
+	CmdSelected  int
+	AllCmds      []TerminalCommand
+	FilteredCmds []TerminalCommand
+	selectedCmd  *TerminalCommand
+
+	// Search state
+	searchInput textinput.Model
+	searching   bool
 
 	// Layout & scrolling
 	viewport     viewport.Model
@@ -61,10 +79,16 @@ type Model struct {
 	windowHeight int
 	ready        bool
 
-	// Focus & form state
+	// Focus, edit & form state
 	focusIndex int
 	inputs     []textinput.Model // 0: Name, 1: Description, 2: Execute
+	editingID  *int64
 	formErr    string
+	statusMsg  string
+
+	// Delete confirmation state
+	deletingCmd      *TerminalCommand
+	deleteConfirmYes bool
 
 	loading bool
 	err     error
@@ -90,8 +114,22 @@ var (
 			Foreground(lipgloss.Color("#FF5555")).
 			Bold(true)
 
+	statusStyle = lipgloss.NewStyle().
+			Foreground(lipgloss.Color("#50FA7B")).
+			Bold(true)
+
 	scrollHintStyle = lipgloss.NewStyle().
 			Foreground(lipgloss.Color("#666666"))
+
+	searchBoxStyle = lipgloss.NewStyle().
+			Border(lipgloss.RoundedBorder()).
+			BorderForeground(lipgloss.Color("#444444")).
+			Padding(0, 1)
+
+	searchBoxActiveStyle = lipgloss.NewStyle().
+				Border(lipgloss.RoundedBorder()).
+				BorderForeground(lipgloss.Color("#FF69B4")).
+				Padding(0, 1)
 
 	formBoxStyle = lipgloss.NewStyle().
 			Border(lipgloss.RoundedBorder()).
@@ -102,6 +140,11 @@ var (
 				Border(lipgloss.RoundedBorder()).
 				BorderForeground(lipgloss.Color("#FF69B4")).
 				Padding(0, 1)
+
+	deleteBoxStyle = lipgloss.NewStyle().
+			Border(lipgloss.RoundedBorder()).
+			BorderForeground(lipgloss.Color("#FF5555")).
+			Padding(0, 1)
 
 	focusedLabelStyle = lipgloss.NewStyle().
 				Foreground(lipgloss.Color("#FF69B4")).
@@ -120,16 +163,21 @@ var (
 				Background(lipgloss.Color("#FF69B4")).
 				Bold(true).
 				Padding(0, 2)
+
+	dangerButtonStyle = lipgloss.NewStyle().
+				Foreground(lipgloss.Color("#FFFFFF")).
+				Background(lipgloss.Color("#FF5555")).
+				Bold(true).
+				Padding(0, 2)
 )
 
-func newFormInput(placeholder string, charLimit, width int) textinput.Model {
+func newStyledInput(placeholder string, charLimit, width int) textinput.Model {
 	ti := textinput.New()
 	ti.Placeholder = placeholder
 	ti.CharLimit = charLimit
 	ti.Prompt = ""
 	ti.SetWidth(width)
 
-	// Configure Bubbles v2 textinput styles
 	styles := textinput.DefaultDarkStyles()
 	styles.Focused.Text = lipgloss.NewStyle().Foreground(lipgloss.Color("#FFFFFF"))
 	styles.Focused.Placeholder = lipgloss.NewStyle().Foreground(lipgloss.Color("#555555"))
@@ -142,18 +190,48 @@ func newFormInput(placeholder string, charLimit, width int) textinput.Model {
 }
 
 func NewModel(db *sql.DB) Model {
-	nameInput := newFormInput("e.g., Deploy Staging", 64, 40)
-	descInput := newFormInput("e.g., Build and push container to staging", 128, 40)
-	execInput := newFormInput("e.g., docker compose up -d --build", 256, 40)
+	searchInput := newStyledInput("Press / to search commands...", 64, searchInputWidth)
+	nameInput := newStyledInput("e.g., Deploy Staging", 64, 48)
+	descInput := newStyledInput("e.g., Build and push container to staging", 128, 48)
+	execInput := newStyledInput("e.g., docker compose up -d --build", 256, 48)
 
-	vp := viewport.New(viewport.WithWidth(80), viewport.WithHeight(10))
+	vp := viewport.New(viewport.WithWidth(68), viewport.WithHeight(10))
 
-	return Model{
-		Database:   db,
-		viewport:   vp,
-		focusIndex: focusList,
-		inputs:     []textinput.Model{nameInput, descInput, execInput},
-		loading:    true,
+	m := Model{
+		Database:    db,
+		searchInput: searchInput,
+		viewport:    vp,
+		focusIndex:  focusList,
+		inputs:      []textinput.Model{nameInput, descInput, execInput},
+		loading:     true,
+	}
+	m.syncInputWidths()
+	return m
+}
+
+// SelectedCommand returns the command chosen for in-place execution (Shift+Enter),
+// or nil if the user quit or launched commands in new terminals.
+func (m Model) SelectedCommand() *TerminalCommand {
+	return m.selectedCmd
+}
+
+func (m Model) appWidth() int {
+	lockedWidth := 9 + 1 + searchInputWidth + 18 + 4
+	if m.windowWidth > 0 && m.windowWidth < lockedWidth {
+		return max(36, m.windowWidth)
+	}
+	return lockedWidth
+}
+
+func (m *Model) syncInputWidths() {
+	w := m.appWidth()
+
+	sWidth := max(14, w-32)
+	m.searchInput.SetWidth(sWidth)
+
+	fWidth := max(16, w-19)
+	for i := range m.inputs {
+		m.inputs[i].SetWidth(fWidth)
 	}
 }
 
@@ -184,13 +262,103 @@ func loadCommandsCmd(db *sql.DB) tea.Cmd {
 	}
 }
 
-func saveCommandCmd(db *sql.DB, name, desc, execStr string) tea.Cmd {
+func saveOrUpdateCommandCmd(db *sql.DB, editID *int64, name, desc, execStr string) tea.Cmd {
 	return func() tea.Msg {
 		if db == nil {
 			return commandSavedMsg{err: fmt.Errorf("database connection is nil")}
 		}
-		err := litedb.SaveCommand(db, name, desc, execStr)
+		var err error
+		if editID != nil {
+			err = litedb.UpdateCommand(db, *editID, name, desc, execStr)
+		} else {
+			err = litedb.SaveCommand(db, name, desc, execStr)
+		}
 		return commandSavedMsg{err: err}
+	}
+}
+
+func deleteCommandCmd(db *sql.DB, id int64) tea.Cmd {
+	return func() tea.Msg {
+		if db == nil {
+			return commandDeletedMsg{err: fmt.Errorf("database connection is nil")}
+		}
+		err := litedb.DeleteCommand(db, id)
+		return commandDeletedMsg{err: err}
+	}
+}
+
+// spawnNewTerminalCmd updates last_used and launches the command in a detached terminal window.
+func spawnNewTerminalCmd(db *sql.DB, target TerminalCommand) tea.Cmd {
+	return func() tea.Msg {
+		if db != nil {
+			_ = litedb.UpdateLastUsed(db, target.ID)
+		}
+		err := launchInNewTerminal(target.Execute)
+		return commandSpawnedMsg{name: target.Name, err: err}
+	}
+}
+
+func launchInNewTerminal(commandStr string) error {
+	shell := os.Getenv("SHELL")
+	if shell == "" {
+		shell = "sh"
+	}
+
+	switch runtime.GOOS {
+	case "windows":
+		// Prefer Windows Terminal if available, fallback to cmd start
+		if _, err := exec.LookPath("wt"); err == nil {
+			return exec.Command("wt", "new-tab", "cmd", "/K", commandStr).Start()
+		}
+		return exec.Command("cmd", "/C", "start", "cmd", "/K", commandStr).Start()
+
+	case "darwin":
+		escaped := strings.ReplaceAll(commandStr, `\`, `\\`)
+		escaped = strings.ReplaceAll(escaped, `"`, `\"`)
+		script := fmt.Sprintf(`tell application "Terminal" to do script "%s"`, escaped)
+		return exec.Command("osascript", "-e", script).Start()
+
+	default:
+		// Linux / BSD: check $TERMINAL first, then common terminal emulators
+		candidates := []string{}
+		if envTerm := os.Getenv("TERMINAL"); envTerm != "" {
+			candidates = append(candidates, envTerm)
+		}
+		candidates = append(candidates,
+			"ghostty",
+			"kitty",
+			"alacritty",
+			"foot",
+			"wezterm",
+			"x-terminal-emulator",
+			"gnome-terminal",
+			"konsole",
+			"xterm",
+		)
+
+		for _, bin := range candidates {
+			path, err := exec.LookPath(bin)
+			if err != nil {
+				continue
+			}
+
+			var cmd *exec.Cmd
+			switch bin {
+			case "wezterm":
+				cmd = exec.Command(path, "start", "--", shell, "-ic", commandStr)
+			case "gnome-terminal":
+				cmd = exec.Command(path, "--", shell, "-ic", commandStr)
+			default:
+				// ghostty, kitty, alacritty, foot, konsole, xterm all accept -e
+				cmd = exec.Command(path, "-e", shell, "-ic", commandStr)
+			}
+
+			if err := cmd.Start(); err == nil {
+				go func() { _ = cmd.Wait() }()
+				return nil
+			}
+		}
+		return fmt.Errorf("no supported terminal emulator found (set $TERMINAL)")
 	}
 }
 
@@ -221,10 +389,56 @@ func LoadTerminalCommands(db *sql.DB) ([]TerminalCommand, error) {
 	return tuiCmds, nil
 }
 
+func (m *Model) applyFilter() {
+	query := strings.ToLower(strings.TrimSpace(m.searchInput.Value()))
+	if query == "" {
+		m.FilteredCmds = m.AllCmds
+	} else {
+		var matches []TerminalCommand
+		for _, c := range m.AllCmds {
+			if strings.Contains(strings.ToLower(c.Name), query) ||
+				strings.Contains(strings.ToLower(c.Description), query) ||
+				strings.Contains(strings.ToLower(c.Execute), query) {
+				matches = append(matches, c)
+			}
+		}
+		m.FilteredCmds = matches
+	}
+
+	if m.CmdSelected >= len(m.FilteredCmds) {
+		m.CmdSelected = max(0, len(m.FilteredCmds)-1)
+	}
+}
+
+func (m *Model) startSearch() tea.Cmd {
+	m.searching = true
+	m.focusIndex = focusList
+	for i := range m.inputs {
+		m.inputs[i].Blur()
+	}
+	cmd := m.searchInput.Focus()
+	m.syncViewport()
+	return cmd
+}
+
+func (m *Model) stopSearch(clearQuery bool) {
+	m.searching = false
+	m.searchInput.Blur()
+	if clearQuery {
+		m.searchInput.SetValue("")
+		m.applyFilter()
+	}
+	m.syncViewport()
+}
+
 func (m *Model) setFocus(idx int) tea.Cmd {
 	m.focusIndex = idx
-	var cmds []tea.Cmd
+	if m.searching {
+		m.searching = false
+		m.searchInput.Blur()
+	}
 
+	var cmds []tea.Cmd
 	for i := range m.inputs {
 		if i+1 == m.focusIndex {
 			cmds = append(cmds, m.inputs[i].Focus())
@@ -241,7 +455,18 @@ func (m *Model) clearForm() {
 	for i := range m.inputs {
 		m.inputs[i].SetValue("")
 	}
+	m.editingID = nil
 	m.formErr = ""
+}
+
+func (m *Model) startEdit(cmd TerminalCommand) tea.Cmd {
+	id := cmd.ID
+	m.editingID = &id
+	m.formErr = ""
+	m.inputs[0].SetValue(cmd.Name)
+	m.inputs[1].SetValue(cmd.Description)
+	m.inputs[2].SetValue(cmd.Execute)
+	return m.setFocus(focusName)
 }
 
 func (m *Model) recalculateLayout() {
@@ -249,16 +474,19 @@ func (m *Model) recalculateLayout() {
 		return
 	}
 
-	formHeight := lipgloss.Height(m.renderForm())
-	chromeHeight := 6
-	if m.err != nil {
+	m.syncInputWidths()
+	w := m.appWidth()
+
+	searchHeight := lipgloss.Height(m.renderSearchBar())
+	bottomHeight := lipgloss.Height(m.renderBottomSection())
+	chromeHeight := searchHeight + bottomHeight + 6
+	if m.err != nil || m.statusMsg != "" {
 		chromeHeight += 2
 	}
 
-	vpHeight := max(3, m.windowHeight-formHeight-chromeHeight)
-	vpWidth := max(20, m.windowWidth)
+	vpHeight := max(3, m.windowHeight-chromeHeight)
 
-	m.viewport.SetWidth(vpWidth)
+	m.viewport.SetWidth(w)
 	m.viewport.SetHeight(vpHeight)
 	m.syncViewport()
 }
@@ -269,7 +497,7 @@ func (m *Model) syncViewport() {
 }
 
 func (m *Model) ensureSelectedVisible() {
-	if len(m.AllCmds) == 0 || m.viewport.Height() <= 0 {
+	if len(m.FilteredCmds) == 0 || m.viewport.Height() <= 0 {
 		return
 	}
 
@@ -294,11 +522,6 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.windowHeight = msg.Height
 		m.ready = true
 
-		inputWidth := max(20, min(50, msg.Width-22))
-		for i := range m.inputs {
-			m.inputs[i].SetWidth(inputWidth)
-		}
-
 		m.recalculateLayout()
 		return m, nil
 
@@ -307,12 +530,10 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.err = msg.err
 		if msg.err == nil {
 			m.AllCmds = msg.cmds
-			if m.CmdSelected >= len(m.AllCmds) {
-				m.CmdSelected = max(0, len(m.AllCmds)-1)
-			}
+			m.applyFilter()
 		}
 
-		if len(m.AllCmds) == 0 && m.focusIndex == focusList {
+		if len(m.AllCmds) == 0 && m.focusIndex == focusList && !m.searching {
 			cmd := m.setFocus(focusName)
 			m.recalculateLayout()
 			return m, cmd
@@ -328,53 +549,178 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			return m, nil
 		}
 		m.clearForm()
+		m.statusMsg = "Command saved."
 		m.loading = true
 		cmd := m.setFocus(focusList)
 		return m, tea.Batch(cmd, loadCommandsCmd(m.Database))
+
+	case commandDeletedMsg:
+		m.deletingCmd = nil
+		if msg.err != nil {
+			m.err = fmt.Errorf("delete failed: %w", msg.err)
+			m.recalculateLayout()
+			return m, nil
+		}
+		m.statusMsg = "Command deleted."
+		m.loading = true
+		return m, loadCommandsCmd(m.Database)
+
+	case commandSpawnedMsg:
+		if msg.err != nil {
+			m.err = fmt.Errorf("launch failed: %w", msg.err)
+			m.statusMsg = ""
+			m.recalculateLayout()
+			return m, nil
+		}
+		m.err = nil
+		m.statusMsg = fmt.Sprintf("Launched %q in new terminal", msg.name)
+		// Reload list silently so last_used timestamps & sort order stay fresh
+		return m, loadCommandsCmd(m.Database)
 
 	case tea.KeyPressMsg:
 		key := msg.String()
 
 		if key == "ctrl+c" {
+			m.selectedCmd = nil
 			return m, tea.Quit
 		}
 
+		// --- Branch 0: Delete Confirmation Modal is Active ---
+		if m.deletingCmd != nil {
+			switch key {
+			case "y", "Y":
+				targetID := m.deletingCmd.ID
+				m.deletingCmd = nil
+				m.loading = true
+				return m, deleteCommandCmd(m.Database, targetID)
+
+			case "n", "N", "esc":
+				m.deletingCmd = nil
+				m.recalculateLayout()
+				return m, nil
+
+			case "left", "h":
+				m.deleteConfirmYes = true
+				return m, nil
+
+			case "right", "l":
+				m.deleteConfirmYes = false
+				return m, nil
+
+			case "tab", "shift+tab":
+				m.deleteConfirmYes = !m.deleteConfirmYes
+				return m, nil
+
+			case "enter":
+				if m.deleteConfirmYes {
+					targetID := m.deletingCmd.ID
+					m.deletingCmd = nil
+					m.loading = true
+					return m, deleteCommandCmd(m.Database, targetID)
+				}
+				m.deletingCmd = nil
+				m.recalculateLayout()
+				return m, nil
+			}
+			return m, nil
+		}
+
+		// --- Branch 1: Search Input is Active ---
+		if m.searching {
+			switch key {
+			case "esc":
+				m.stopSearch(true)
+				return m, nil
+
+			case "enter", "down":
+				m.stopSearch(false)
+				return m, nil
+
+			case "tab":
+				m.stopSearch(false)
+				return m, m.setFocus(focusName)
+			}
+
+			var cmd tea.Cmd
+			m.searchInput, cmd = m.searchInput.Update(msg)
+			m.CmdSelected = 0
+			m.applyFilter()
+			m.syncViewport()
+			return m, cmd
+		}
+
+		// Tab / Shift+Tab cycles focus across list -> inputs -> Save/Edit -> Clear
 		switch key {
 		case "tab":
 			next := (m.focusIndex + 1) % totalFocusStates
-			if next == focusList && len(m.AllCmds) == 0 {
+			if next == focusList && len(m.FilteredCmds) == 0 {
 				next = focusName
 			}
 			return m, m.setFocus(next)
 
 		case "shift+tab":
 			prev := (m.focusIndex - 1 + totalFocusStates) % totalFocusStates
-			if prev == focusList && len(m.AllCmds) == 0 {
+			if prev == focusList && len(m.FilteredCmds) == 0 {
 				prev = focusClearBtn
 			}
 			return m, m.setFocus(prev)
 		}
 
-		// Command list focused
+		// --- Branch 2: Command List is Focused ---
 		if m.focusIndex == focusList {
 			switch key {
+			case "/":
+				return m, m.startSearch()
+
+			case "esc":
+				if m.searchInput.Value() != "" {
+					m.searchInput.SetValue("")
+					m.applyFilter()
+					m.syncViewport()
+				}
+				return m, nil
+
 			case "q":
+				m.selectedCmd = nil
 				return m, tea.Quit
 
 			case "r":
 				m.loading = true
 				m.err = nil
+				m.statusMsg = ""
 				return m, loadCommandsCmd(m.Database)
+
+			case "e":
+				if len(m.FilteredCmds) > 0 {
+					cmd := m.startEdit(m.FilteredCmds[m.CmdSelected])
+					m.recalculateLayout()
+					return m, cmd
+				}
+				return m, nil
+
+			case "d":
+				if len(m.FilteredCmds) > 0 {
+					target := m.FilteredCmds[m.CmdSelected]
+					if m.editingID != nil && *m.editingID == target.ID {
+						m.clearForm()
+					}
+					m.deletingCmd = &target
+					m.deleteConfirmYes = false
+					m.recalculateLayout()
+				}
+				return m, nil
 
 			case "up", "k":
 				if m.CmdSelected > 0 {
 					m.CmdSelected--
 					m.syncViewport()
+				} else {
+					return m, m.startSearch()
 				}
 				return m, nil
 
 			case "down", "j":
-				if m.CmdSelected < len(m.AllCmds)-1 {
+				if m.CmdSelected < len(m.FilteredCmds)-1 {
 					m.CmdSelected++
 					m.syncViewport()
 				} else {
@@ -388,13 +734,22 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				return m, nil
 
 			case "pgdown":
-				m.CmdSelected = min(len(m.AllCmds)-1, m.CmdSelected+max(1, m.viewport.Height()/linesPerCommand))
+				m.CmdSelected = min(len(m.FilteredCmds)-1, m.CmdSelected+max(1, m.viewport.Height()/linesPerCommand))
 				m.syncViewport()
 				return m, nil
 
 			case "enter":
-				if len(m.AllCmds) > 0 {
-					selected := m.AllCmds[m.CmdSelected]
+				// Run in a new terminal window and keep the launcher open
+				if len(m.FilteredCmds) > 0 {
+					selected := m.FilteredCmds[m.CmdSelected]
+					return m, spawnNewTerminalCmd(m.Database, selected)
+				}
+				return m, nil
+
+			case "shift+enter", "alt+enter":
+				// Exit the launcher and run in the current terminal
+				if len(m.FilteredCmds) > 0 {
+					selected := m.FilteredCmds[m.CmdSelected]
 					m.selectedCmd = &selected
 					if m.Database != nil {
 						_ = litedb.UpdateLastUsed(m.Database, selected.ID)
@@ -405,17 +760,22 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			}
 		}
 
-		// Form is Focused
+		// --- Branch 3: Form is Focused ---
 		switch key {
 		case "esc":
-			if len(m.AllCmds) > 0 {
-				return m, m.setFocus(focusList)
+			if m.editingID != nil {
+				m.clearForm()
+			}
+			if len(m.FilteredCmds) > 0 {
+				cmd := m.setFocus(focusList)
+				m.recalculateLayout()
+				return m, cmd
 			}
 
 		case "up":
 			prev := m.focusIndex - 1
-			if prev == focusList && len(m.AllCmds) == 0 {
-				return m, nil
+			if prev == focusList && len(m.FilteredCmds) == 0 {
+				return m, m.startSearch()
 			}
 			return m, m.setFocus(prev)
 
@@ -454,11 +814,12 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				}
 
 				m.formErr = ""
-				return m, saveCommandCmd(m.Database, name, desc, execStr)
+				return m, saveOrUpdateCommandCmd(m.Database, m.editingID, name, desc, execStr)
 			}
 		}
 	}
 
+	// Forward remaining keystrokes to the active v2 textinput
 	if m.focusIndex >= focusName && m.focusIndex <= focusExecute {
 		inputIdx := m.focusIndex - 1
 		var cmd tea.Cmd
@@ -469,20 +830,47 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	return m, nil
 }
 
+func (m Model) renderSearchBar() string {
+	w := m.appWidth()
+
+	label := blurredLabelStyle.Render("/ Search:")
+	if m.searching {
+		label = focusedLabelStyle.Render("/ Search:")
+	}
+
+	var status string
+	if len(m.AllCmds) > 0 {
+		if m.searchInput.Value() != "" {
+			status = scrollHintStyle.Render(fmt.Sprintf(" (%d/%d)", len(m.FilteredCmds), len(m.AllCmds)))
+		} else if m.viewport.TotalLineCount() > m.viewport.Height() {
+			status = scrollHintStyle.Render(fmt.Sprintf(" (%d/%d)", m.CmdSelected+1, len(m.FilteredCmds)))
+		}
+	}
+
+	content := label + " " + m.searchInput.View() + status
+	if m.searching {
+		return searchBoxActiveStyle.Width(w).Render(content)
+	}
+	return searchBoxStyle.Width(w).Render(content)
+}
+
 func (m Model) renderCommandList() string {
 	if len(m.AllCmds) == 0 {
 		return descStyle.Render("No commands saved yet. Add one below!")
 	}
+	if len(m.FilteredCmds) == 0 {
+		return descStyle.Render(fmt.Sprintf("No commands matching %q.", m.searchInput.Value()))
+	}
 
 	var b strings.Builder
-	for i, cmd := range m.AllCmds {
+	for i, cmd := range m.FilteredCmds {
 		status := "never used"
 		if cmd.LastUsed > 0 {
 			status = "last used " + time.Unix(cmd.LastUsed, 0).Format("Jan 02 15:04")
 		}
 		meta := metaStyle.Render(" (" + status + ")")
 
-		if m.focusIndex == focusList && i == m.CmdSelected {
+		if m.focusIndex == focusList && !m.searching && m.deletingCmd == nil && i == m.CmdSelected {
 			name := selectedNameStyle.Render("> " + cmd.Name)
 			b.WriteString(name + meta + "\n")
 		} else if i == m.CmdSelected {
@@ -496,16 +884,42 @@ func (m Model) renderCommandList() string {
 		desc := descStyle.Render(cmd.Description)
 		b.WriteString(desc + "\n")
 
-		if i < len(m.AllCmds)-1 {
+		if i < len(m.FilteredCmds)-1 {
 			b.WriteString("\n")
 		}
 	}
 	return b.String()
 }
 
+func (m Model) renderDeleteConfirm() string {
+	w := m.appWidth()
+
+	var b strings.Builder
+	prompt := fmt.Sprintf("Delete this command? (%s)", m.deletingCmd.Name)
+	b.WriteString(errorStyle.Render(prompt) + "\n\n")
+
+	yesBtn := buttonStyle.Render("Yes (y)")
+	noBtn := buttonStyle.Render("No (n)")
+
+	if m.deleteConfirmYes {
+		yesBtn = dangerButtonStyle.Render("[ Yes (y) ]")
+	} else {
+		noBtn = focusedButtonStyle.Render("[ No (n) ]")
+	}
+
+	b.WriteString("  " + yesBtn + "   " + noBtn + "\n")
+	return deleteBoxStyle.Width(w).Render(b.String())
+}
+
 func (m Model) renderForm() string {
+	w := m.appWidth()
+
 	var form strings.Builder
-	form.WriteString("Add New Command\n\n")
+	if m.editingID != nil {
+		form.WriteString(focusedLabelStyle.Render("Edit Command") + "\n\n")
+	} else {
+		form.WriteString("Add New Command\n\n")
+	}
 
 	labels := []string{"Name:       ", "Description:", "Command:    "}
 	for i, label := range labels {
@@ -519,14 +933,24 @@ func (m Model) renderForm() string {
 
 	form.WriteString("\n")
 
-	saveBtn := buttonStyle.Render("Save")
-	if m.focusIndex == focusSaveBtn {
-		saveBtn = focusedButtonStyle.Render("[ Save ]")
+	primaryLabel := "Save"
+	if m.editingID != nil {
+		primaryLabel = "Edit"
 	}
 
-	clearBtn := buttonStyle.Render("Clear")
+	saveBtn := buttonStyle.Render(primaryLabel)
+	if m.focusIndex == focusSaveBtn {
+		saveBtn = focusedButtonStyle.Render("[ " + primaryLabel + " ]")
+	}
+
+	clearLabel := "Clear"
+	if m.editingID != nil {
+		clearLabel = "Cancel / Clear"
+	}
+
+	clearBtn := buttonStyle.Render(clearLabel)
 	if m.focusIndex == focusClearBtn {
-		clearBtn = focusedButtonStyle.Render("[ Clear ]")
+		clearBtn = focusedButtonStyle.Render("[ " + clearLabel + " ]")
 	}
 
 	form.WriteString("  " + saveBtn + "   " + clearBtn + "\n")
@@ -536,9 +960,16 @@ func (m Model) renderForm() string {
 	}
 
 	if m.focusIndex > focusList {
-		return formBoxActiveStyle.Render(form.String())
+		return formBoxActiveStyle.Width(w).Render(form.String())
 	}
-	return formBoxStyle.Render(form.String())
+	return formBoxStyle.Width(w).Render(form.String())
+}
+
+func (m Model) renderBottomSection() string {
+	if m.deletingCmd != nil {
+		return m.renderDeleteConfirm()
+	}
+	return m.renderForm()
 }
 
 func (m Model) View() tea.View {
@@ -549,23 +980,35 @@ func (m Model) View() tea.View {
 	var b strings.Builder
 
 	if m.err != nil {
-		b.WriteString(errorStyle.Render(fmt.Sprintf("Error loading commands: %v", m.err)) + "\n\n")
+		b.WriteString(errorStyle.Render(fmt.Sprintf("Error: %v", m.err)) + "\n\n")
+	} else if m.statusMsg != "" {
+		b.WriteString(statusStyle.Render("✓ "+m.statusMsg) + "\n\n")
 	}
 
-	header := "Select a command:"
-	if len(m.AllCmds) > 0 && m.viewport.TotalLineCount() > m.viewport.Height() {
-		scrollInfo := fmt.Sprintf(" (%d/%d • %.0f%%)", m.CmdSelected+1, len(m.AllCmds), m.viewport.ScrollPercent()*100)
-		header += scrollHintStyle.Render(scrollInfo)
-	}
-	b.WriteString(header + "\n\n")
-
+	b.WriteString(m.renderSearchBar() + "\n\n")
 	b.WriteString(m.viewport.View() + "\n\n")
-	b.WriteString(m.renderForm() + "\n\n")
+	b.WriteString(m.renderBottomSection() + "\n\n")
 
-	if m.focusIndex == focusList {
-		b.WriteString("↑/↓: navigate • tab: add form • enter: run • r: refresh • q: quit")
+	// Two-line context-sensitive footer
+	if m.deletingCmd != nil {
+		b.WriteString("←/→: select • enter: confirm\n")
+		b.WriteString("y: delete • n/esc: cancel")
+	} else if m.searching {
+		b.WriteString("↑/↓/enter: browse matches • /: search\n")
+		b.WriteString("esc: clear search • tab: add form • ctrl+c: quit")
+	} else if m.focusIndex == focusList {
+		line1 := "↑/↓: navigate • enter: new term • shift+enter: here • /: search"
+		if m.searchInput.Value() != "" {
+			line1 += " • esc: clear"
+		}
+		b.WriteString(line1 + "\n")
+		b.WriteString("e: edit • d: delete • tab: add form • r: refresh • q: quit")
+	} else if m.editingID != nil {
+		b.WriteString("tab/shift+tab: next/prev field • enter: save changes\n")
+		b.WriteString("esc: cancel edit • ctrl+c: quit")
 	} else {
-		b.WriteString("tab/shift+tab: next/prev field • enter: submit/activate • esc: back to list • ctrl+c: quit")
+		b.WriteString("tab/shift+tab: next/prev field • enter: submit/activate\n")
+		b.WriteString("esc: back to list • ctrl+c: quit")
 	}
 
 	v := tea.NewView(b.String())
