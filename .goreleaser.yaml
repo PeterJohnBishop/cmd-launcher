@@ -1,0 +1,47 @@
+version: 2
+
+project_name: cmd-launcher
+
+before:
+  hooks:
+    - go mod tidy
+
+builds:
+  - id: cmd-launcher
+    main: .
+    binary: cmd-launcher
+    env:
+      - CGO_ENABLED=0
+    goos:
+      - linux
+      - darwin
+    goarch:
+      - amd64
+      - arm64
+    ldflags:
+      - -s -w -X main.version={{.Version}}
+
+archives:
+  - id: default
+    formats:
+      - tar.gz
+    name_template: "{{ .ProjectName }}_{{ .Version }}_{{ .Os }}_{{ .Arch }}"
+
+checksum:
+  name_template: "checksums.txt"
+
+brews:
+  - name: cmd-launcher
+    repository:
+      owner: PeterJohnBishop
+      name: https://github.com/PeterJohnBishop/homebrew-tap
+      branch: main
+      token: "{{ .Env.HOMEBREW_TAP_GITHUB_TOKEN }}"
+    directory: Formula
+    homepage: "https://github.com/PeterJohnBishop/cmd-launcher"
+    description: "Fast, keyboard-first terminal command launcher built with Bubble Tea and SQLite"
+    license: "MIT"
+    install: |
+      bin.install "cmd-launcher"
+    test: |
+      assert_predicate bin/"cmd-launcher", :exist?
